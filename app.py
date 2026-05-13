@@ -131,19 +131,22 @@ def process_data(raw: list, year: int = 2026) -> dict:
 
 
 # ── 回测引擎 ──
-def run_backtest(raw: list, year: int = 2026, fast=12, slow=26, signal=9):
+def run_backtest(raw: list, year: int = 2026, fast=12, slow=26, signal=9, start_date=None, end_date=None, force_close=True):
     """
-    逐日分时MACD回测: 每个交易日独立计算MACD (与图表一致),
-    每个金叉买入、每个死叉卖出, 日内可多次交易.
-    信号在当根K线收盘确认, 以下一根K线开盘价成交.
-    最后一根K线出信号则以该根收盘价成交.
-    收盘时若仍持仓, 以收盘价强制平仓.
+    逐日分时MACD回测.
+    force_close=True: 尾盘无死叉则强制平仓(不隔夜)
+    force_close=False: 持仓过夜, 次日继续等死叉卖出
     """
     from collections import OrderedDict
 
     filtered = [d for d in raw if d["day"].startswith(str(year))]
     if not filtered:
         filtered = raw
+
+    if start_date:
+        filtered = [d for d in filtered if d["day"][:10] >= start_date]
+    if end_date:
+        filtered = [d for d in filtered if d["day"][:10] <= end_date]
 
     # 按日分组
     days_data = OrderedDict()
@@ -155,6 +158,8 @@ def run_backtest(raw: list, year: int = 2026, fast=12, slow=26, signal=9):
 
     trades = []
     trade_id = 0
+    holding = False
+    buy_info = None
 
     for date, items in days_data.items():
         if len(items) < 5:
@@ -164,18 +169,14 @@ def run_backtest(raw: list, year: int = 2026, fast=12, slow=26, signal=9):
         opens = [float(it["open"]) for it in items]
         closes = [float(it["close"]) for it in items]
 
-        # 每日独立计算MACD (和图表渲染一致)
+        # 每日独立计算MACD
         dif, dea, hist = calc_macd(closes, fast, slow, signal)
-
-        holding = False
-        buy_info = None
 
         for i in range(1, len(dif)):
             prev_diff = dif[i - 1] - dea[i - 1]
             curr_diff = dif[i] - dea[i]
 
             if not holding and prev_diff <= 0 and curr_diff > 0:
-                # 金叉信号 → 以当根K线开盘价买入
                 buy_info = {
                     "signal_time": datetimes[i],
                     "buy_time": datetimes[i],
@@ -184,7 +185,6 @@ def run_backtest(raw: list, year: int = 2026, fast=12, slow=26, signal=9):
                 holding = True
 
             elif holding and prev_diff >= 0 and curr_diff < 0:
-                # 死叉信号 → 以当根K线开盘价卖出
                 sell_price = round(opens[i], 4)
                 sell_time = datetimes[i]
                 pnl = round((sell_price - buy_info["buy_price"]) / buy_info["buy_price"] * 100, 2)
@@ -201,8 +201,8 @@ def run_backtest(raw: list, year: int = 2026, fast=12, slow=26, signal=9):
                 holding = False
                 buy_info = None
 
-        # 收盘仍持仓 → 以收盘价强制平仓
-        if holding and buy_info:
+        # 当日收盘仍持仓
+        if holding and buy_info and force_close:
             sell_price = round(closes[-1], 4)
             pnl = round((sell_price - buy_info["buy_price"]) / buy_info["buy_price"] * 100, 2)
             trade_id += 1
@@ -216,6 +216,28 @@ def run_backtest(raw: list, year: int = 2026, fast=12, slow=26, signal=9):
                 "win": pnl > 0,
                 "forced": True,
             })
+            holding = False
+            buy_info = None
+        # force_close=False 时 holding 和 buy_info 保留到下一个交易日
+
+    # 最后一天结束仍持仓 (仅 force_close=False 时可能出现)
+    if holding and buy_info:
+        # 取最后一个交易日的收盘价
+        last_items = list(days_data.values())[-1]
+        sell_price = round(float(last_items[-1]["close"]), 4)
+        sell_time = last_items[-1]["day"]
+        pnl = round((sell_price - buy_info["buy_price"]) / buy_info["buy_price"] * 100, 2)
+        trade_id += 1
+        trades.append({
+            "id": trade_id,
+            "buy_time": buy_info["buy_time"],
+            "buy_price": buy_info["buy_price"],
+            "sell_time": sell_time + " (持仓中)",
+            "sell_price": sell_price,
+            "pnl": pnl,
+            "win": pnl > 0,
+            "open": True,
+        })
 
     # 统计
     total = len(trades)
@@ -301,6 +323,9 @@ def api_backtest():
         return jsonify({"error": "请输入股票代码"}), 400
     symbol = code_to_symbol(code)
     name = get_stock_name(symbol)
+    start_date = request.args.get("start", "").strip() or None
+    end_date = request.args.get("end", "").strip() or None
+    force_close = request.args.get("force_close", "1").strip() != "0"
     try:
         raw = fetch_kline(symbol, scale=5, datalen=5000)
     except Exception as e:
@@ -308,9 +333,12 @@ def api_backtest():
     if not raw:
         return jsonify({"error": f"未获取到 {symbol} 的数据"}), 404
 
-    result = run_backtest(raw)
+    result = run_backtest(raw, start_date=start_date, end_date=end_date, force_close=force_close)
     result["symbol"] = symbol
     result["name"] = name
+    # 返回可用日期范围供前端使用
+    all_dates = sorted(set(d["day"][:10] for d in raw if d["day"].startswith("2026")))
+    result["date_range"] = {"min": all_dates[0], "max": all_dates[-1]} if all_dates else {}
     return jsonify(result)
 
 
@@ -524,6 +552,56 @@ HTML_TEMPLATE = r'''<!DOCTYPE html>
   }
   .bt-close:hover { color: var(--text-primary); background: var(--bg-hover); }
 
+  /* Date filter */
+  .bt-date-filter {
+    padding: 12px 20px; border-bottom: 1px solid var(--border);
+    display: flex; flex-direction: column; gap: 8px; flex-shrink: 0;
+  }
+  .bt-date-row {
+    display: flex; align-items: center; gap: 8px;
+  }
+  .bt-date-row label {
+    font-size: 11px; color: var(--text-muted); display: flex; flex-direction: column; gap: 3px; flex: 1;
+  }
+  .bt-date-input {
+    background: var(--bg-card); border: 1px solid var(--border); border-radius: 6px;
+    padding: 6px 8px; color: var(--text-primary); font-family: 'DM Mono', monospace;
+    font-size: 12px; outline: none; width: 100%; color-scheme: dark;
+  }
+  .bt-date-input:focus { border-color: var(--accent); }
+  .bt-date-sep { color: var(--text-muted); font-size: 14px; padding-top: 14px; }
+  .bt-run-btn { padding: 6px 14px; font-size: 12px; margin-top: 14px; flex-shrink: 0; }
+
+  .bt-date-shortcuts { display: flex; gap: 6px; }
+  .bt-shortcut {
+    background: var(--bg-card); border: 1px solid var(--border); border-radius: 5px;
+    padding: 4px 10px; color: var(--text-secondary); font-size: 11px;
+    cursor: pointer; transition: all 0.15s; font-family: 'Outfit', sans-serif;
+  }
+  .bt-shortcut:hover { background: var(--bg-hover); color: var(--text-primary); }
+  .bt-shortcut.active { background: var(--accent-dim); color: var(--accent); border-color: var(--accent); }
+
+  .bt-options-row {
+    display: flex; align-items: center; justify-content: space-between;
+    padding: 0 20px 10px; border-bottom: 1px solid var(--border); flex-shrink: 0;
+  }
+  .bt-toggle-wrap {
+    display: flex; align-items: center; gap: 8px; font-size: 12px; color: var(--text-secondary);
+  }
+  .bt-toggle {
+    position: relative; width: 36px; height: 20px; cursor: pointer;
+  }
+  .bt-toggle input { opacity: 0; width: 0; height: 0; }
+  .bt-toggle .slider {
+    position: absolute; inset: 0; background: var(--border); border-radius: 10px; transition: 0.2s;
+  }
+  .bt-toggle .slider::before {
+    content: ''; position: absolute; width: 14px; height: 14px; left: 3px; bottom: 3px;
+    background: var(--text-secondary); border-radius: 50%; transition: 0.2s;
+  }
+  .bt-toggle input:checked + .slider { background: var(--accent); }
+  .bt-toggle input:checked + .slider::before { transform: translateX(16px); background: white; }
+
   .bt-body { flex: 1; overflow-y: auto; padding: 16px 20px; scrollbar-width: thin; scrollbar-color: var(--border) transparent; }
 
   /* Stats Grid */
@@ -644,6 +722,30 @@ HTML_TEMPLATE = r'''<!DOCTYPE html>
       <h3 id="btTitle">MACD 金叉/死叉回测</h3>
       <button class="bt-close" id="btClose">&times;</button>
     </div>
+    <div class="bt-date-filter" id="btDateFilter" style="display:none;">
+      <div class="bt-date-row">
+        <label>起始<input type="date" id="btStartDate" class="bt-date-input"></label>
+        <span class="bt-date-sep">—</span>
+        <label>截止<input type="date" id="btEndDate" class="bt-date-input"></label>
+        <button class="btn-primary bt-run-btn" id="btRunBtn">回测</button>
+      </div>
+      <div class="bt-date-shortcuts" id="btDateShortcuts">
+        <button class="bt-shortcut" data-range="5">近5日</button>
+        <button class="bt-shortcut" data-range="20">近20日</button>
+        <button class="bt-shortcut" data-range="60">近60日</button>
+        <button class="bt-shortcut active" data-range="all">全部</button>
+      </div>
+    </div>
+    <div class="bt-options-row" id="btOptionsRow" style="display:none;">
+      <div class="bt-toggle-wrap">
+        <span>尾盘平仓</span>
+        <label class="bt-toggle">
+          <input type="checkbox" id="btForceClose" checked>
+          <span class="slider"></span>
+        </label>
+        <span id="btForceCloseLabel" style="color:var(--amber);font-size:11px;">不隔夜</span>
+      </div>
+    </div>
     <div class="bt-body" id="btBody">
       <div style="color:var(--text-muted);text-align:center;padding:40px 0;">点击「MACD 回测」开始</div>
     </div>
@@ -674,10 +776,14 @@ async function fetchData(code) {
   finally { document.getElementById('loading').classList.remove('show'); }
 }
 
-async function fetchBacktest(code) {
+async function fetchBacktest(code, startDate, endDate, forceClose) {
   document.getElementById('loading').classList.add('show');
   try {
-    const r = await fetch(`/api/backtest?code=${encodeURIComponent(code)}`);
+    let url = `/api/backtest?code=${encodeURIComponent(code)}`;
+    if (startDate) url += `&start=${startDate}`;
+    if (endDate) url += `&end=${endDate}`;
+    if (forceClose === false) url += `&force_close=0`;
+    const r = await fetch(url);
     const j = await r.json();
     if (!r.ok) { showToast(j.error||'回测失败'); return null; }
     return j;
@@ -856,9 +962,9 @@ function renderBacktest(bt) {
     <div class="bt-trade-list">`;
 
   bt.trades.forEach(t => {
-    const cls = t.forced ? 'open-pos' : (t.win ? 'win' : 'loss');
+    const cls = t.forced ? 'open-pos' : t.open ? 'open-pos' : (t.win ? 'win' : 'loss');
     const pnlColor = t.pnl >= 0 ? 'var(--red)' : 'var(--green)';
-    const tag = t.forced ? ' <span style="color:var(--amber);font-size:10px;">尾盘平仓</span>' : '';
+    const tag = t.forced ? ' <span style="color:var(--amber);font-size:10px;">尾盘平仓</span>' : t.open ? ' <span style="color:var(--amber);font-size:10px;">持仓中</span>' : '';
     html += `
       <div class="bt-trade ${cls}">
         <div class="bt-trade-header">
@@ -906,20 +1012,86 @@ document.querySelectorAll('.quick-code').forEach(el => {
 });
 
 // Backtest
+let btDateRange = {}; // {min, max} from API
+
+async function runBacktest(startDate, endDate) {
+  document.getElementById('btBody').innerHTML = '<div style="color:var(--text-muted);text-align:center;padding:40px 0;"><div class="spinner" style="margin:0 auto 12px;"></div>正在回测...</div>';
+  const forceClose = document.getElementById('btForceClose').checked;
+  const bt = await fetchBacktest(currentCode, startDate, endDate, forceClose);
+  if (bt) {
+    if (bt.date_range) {
+      btDateRange = bt.date_range;
+      document.getElementById('btStartDate').min = btDateRange.min;
+      document.getElementById('btStartDate').max = btDateRange.max;
+      document.getElementById('btEndDate').min = btDateRange.min;
+      document.getElementById('btEndDate').max = btDateRange.max;
+    }
+    renderBacktest(bt);
+  }
+}
+
 document.getElementById('backtestBtn').addEventListener('click', async () => {
   if (!currentCode) return;
   const panel = document.getElementById('btPanel');
   panel.classList.add('open');
+  document.getElementById('btDateFilter').style.display = '';
+  document.getElementById('btOptionsRow').style.display = '';
   document.getElementById('btTitle').textContent = (DATA?DATA.name:'') + ' MACD回测';
-  document.getElementById('btBody').innerHTML = '<div style="color:var(--text-muted);text-align:center;padding:40px 0;"><div class="spinner" style="margin:0 auto 12px;"></div>正在回测...</div>';
-  const bt = await fetchBacktest(currentCode);
-  if (bt) renderBacktest(bt);
+
+  // 默认"全部"
+  document.getElementById('btStartDate').value = '';
+  document.getElementById('btEndDate').value = '';
+  document.querySelectorAll('.bt-shortcut').forEach(b => b.classList.remove('active'));
+  document.querySelector('.bt-shortcut[data-range="all"]').classList.add('active');
+
+  await runBacktest(null, null);
+});
+
+// 日期快捷按钮
+document.querySelectorAll('.bt-shortcut').forEach(btn => {
+  btn.addEventListener('click', async () => {
+    document.querySelectorAll('.bt-shortcut').forEach(b => b.classList.remove('active'));
+    btn.classList.add('active');
+    const range = btn.dataset.range;
+    if (range === 'all' || !DATA || !DATA.dates.length) {
+      document.getElementById('btStartDate').value = '';
+      document.getElementById('btEndDate').value = '';
+      await runBacktest(null, null);
+    } else {
+      const n = parseInt(range);
+      const dates = DATA.dates;
+      const endDate = dates[dates.length - 1];
+      const startIdx = Math.max(0, dates.length - n);
+      const startDate = dates[startIdx];
+      document.getElementById('btStartDate').value = startDate;
+      document.getElementById('btEndDate').value = endDate;
+      await runBacktest(startDate, endDate);
+    }
+  });
+});
+
+// 手动选日期后点回测
+document.getElementById('btRunBtn').addEventListener('click', async () => {
+  const s = document.getElementById('btStartDate').value || null;
+  const e = document.getElementById('btEndDate').value || null;
+  document.querySelectorAll('.bt-shortcut').forEach(b => b.classList.remove('active'));
+  await runBacktest(s, e);
+});
+
+// 尾盘平仓开关
+document.getElementById('btForceClose').addEventListener('change', async (ev) => {
+  const label = document.getElementById('btForceCloseLabel');
+  label.textContent = ev.target.checked ? '不隔夜' : '可隔夜';
+  label.style.color = ev.target.checked ? 'var(--amber)' : 'var(--cyan)';
+  const s = document.getElementById('btStartDate').value || null;
+  const e = document.getElementById('btEndDate').value || null;
+  await runBacktest(s, e);
 });
 
 document.getElementById('btClose').addEventListener('click', () => {
   document.getElementById('btPanel').classList.remove('open');
   BACKTEST = null;
-  if (DATA) renderChart(DATA.dates[currentIdx]); // 移除标注
+  if (DATA) renderChart(DATA.dates[currentIdx]);
 });
 
 window.addEventListener('resize', () => { if (DATA) Plotly.Plots.resize('chart'); });
